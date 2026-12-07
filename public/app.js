@@ -32,10 +32,15 @@ async function loadKeyPair() {
   const db = await openDB()
   const tx = db.transaction(STORE_NAME, 'readonly')
   const req = tx.objectStore(STORE_NAME).get('durable')
-  return new Promise((resolve, reject) => {
+  const keyPair = await new Promise((resolve, reject) => {
     req.onsuccess = () => resolve(req.result || null)
     req.onerror = () => reject(req.error)
   })
+  if (keyPair && !isAgentKeyAlgorithm(keyPair)) {
+    await discardLegacyAgent()
+    return null
+  }
+  return keyPair
 }
 
 async function clearKeyPair() {
@@ -44,12 +49,51 @@ async function clearKeyPair() {
   tx.objectStore(STORE_NAME).delete('durable')
 }
 
-// Generate a fresh durable Ed25519 key pair and persist it. Per the new
+// The agent's signing key (cnf.jwk) is RS256: RSASSA-PKCS1-v1_5 with
+// SHA-256 and a 2048-bit modulus, the floor RFC 7518 §3.3 sets and every
+// verifier enforces. AAuth requires every party to verify RS256 and
+// ML-DSA-65; Ed25519 is no longer an agent key algorithm.
+const AGENT_KEY_ALGORITHM = {
+  name: 'RSASSA-PKCS1-v1_5',
+  modulusLength: 2048,
+  publicExponent: new Uint8Array([0x01, 0x00, 0x01]), // 65537
+  hash: 'SHA-256',
+}
+const AGENT_KEY_ALG = 'RS256'
+
+function isAgentKeyAlgorithm(keyPair) {
+  const algo = keyPair?.privateKey?.algorithm
+  return algo?.name === AGENT_KEY_ALGORITHM.name &&
+    algo.hash?.name === AGENT_KEY_ALGORITHM.hash &&
+    algo.modulusLength >= AGENT_KEY_ALGORITHM.modulusLength
+}
+
+// A browser that bootstrapped before the move to RS256 holds an Ed25519
+// key in IndexedDB. Drop it with the token and state bound to it, so the
+// page offers Bootstrap again and the next agent gets an RS256 key. The
+// AP's (jkt → agent name) entry for the old key expires on its KV TTL.
+async function discardLegacyAgent() {
+  console.log('[aauth] discarding a stored agent key that is not RS256; bootstrap again')
+  for (const k of [
+    'aauth-agent-token',
+    'aauth-agent-id',
+    'aauth-pending-authorize',
+    'aauth-pending-whoami',
+    'aauth-notes-auth-token',
+  ]) localStorage.removeItem(k)
+  window.aauthClearAllPersistedLogs?.()
+  agentToken = null
+  ephemeralKeyPair = null
+  try { await clearKeyPair() } catch { /* IndexedDB may be unavailable */ }
+}
+
+// Generate a fresh durable RS256 key pair and persist it. Per the new
 // bootstrap protocol the agent's signing key is durable (not rotated on
 // refresh) — the same key sits in cnf.jwk across the agent's lifetime
-// at the AP, with refresh just minting fresh `exp` values.
+// at the AP, with refresh just minting fresh `exp` values. The private
+// key is not extractable; IndexedDB stores the CryptoKey handle itself.
 async function rotateKeyPair() {
-  const keyPair = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])
+  const keyPair = await crypto.subtle.generateKey(AGENT_KEY_ALGORITHM, false, ['sign', 'verify'])
   ephemeralKeyPair = keyPair
   await saveKeyPair(keyPair)
   return keyPair
@@ -214,11 +258,11 @@ window.aauthApplyBootstrapResult = applyBootstrapResult
 // reuses the same key (no rotation), so a single rotate/get/getPublicJwk
 // trio is all the surface area we need.
 // httpsig 2.0 (signature-key -08, RFC 9864) requires every JWK to carry a
-// fully-specified alg; WebCrypto's exportKey does not set one.
+// fully-specified alg. Export only the public members and alg: kty, n, e
+// for RSA. key_ops and ext describe this browser's CryptoKey, not the key.
 async function exportPublicJwkWithAlg(kp) {
-  const jwk = await crypto.subtle.exportKey('jwk', kp.publicKey)
-  jwk.alg = 'Ed25519'
-  return jwk
+  const { kty, n, e } = await crypto.subtle.exportKey('jwk', kp.publicKey)
+  return { kty, n, e, alg: AGENT_KEY_ALG }
 }
 
 window.aauthEphemeral = {
@@ -231,6 +275,7 @@ window.aauthEphemeral = {
   },
   get: () => ephemeralKeyPair,
   getPublicJwk: async () => ephemeralKeyPair ? exportPublicJwkWithAlg(ephemeralKeyPair) : null,
+  exportPublicJwk: exportPublicJwkWithAlg,
 }
 
 // Signed fetch helper exposed for app.js (which can't import sigFetch

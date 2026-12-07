@@ -1,9 +1,10 @@
 name = "playground-aauth-dev"
 main = "src/index.ts"
-compatibility_date = "2025-04-01"
+compatibility_date = "2026-12-01"
 # @hellocoop/httpsig references `Buffer` in signature.js (a Node built-in);
 # nodejs_compat exposes it at the Worker runtime level.
-compatibility_flags = ["nodejs_compat"]
+# webcrypto_modern_algorithms turns on WebCrypto ML-DSA (RFC 9964 AKP keys).
+compatibility_flags = ["nodejs_compat", "webcrypto_modern_algorithms"]
 
 # Opt in to the account-level Workers Trace Events Logpush job (forensic
 # archive: R2 bucket cloudflare-managed-3941311c, WEUR). Per-worker opt-in

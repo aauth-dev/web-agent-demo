@@ -1,8 +1,13 @@
 "use strict";
 (() => {
   var __getOwnPropNames = Object.getOwnPropertyNames;
-  var __esm = (fn, res) => function __init() {
-    return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+  var __esm = (fn, res, err) => function __init() {
+    if (err) throw err[0];
+    try {
+      return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+    } catch (e) {
+      throw err = [e], e;
+    }
   };
 
   // node_modules/@hellocoop/httpsig/dist/esm/errors.js
@@ -282,6 +287,9 @@
         params.push(["n", publicJwk.n]);
       if (publicJwk.e)
         params.push(["e", publicJwk.e]);
+      const { pub } = publicJwk;
+      if (pub)
+        params.push(["pub", pub]);
       return oneMember("hwk", params);
     }
     if (signatureKey.type === "jwt") {
@@ -412,6 +420,23 @@
     RS512: {
       kty: "RSA",
       params: { name: "RSASSA-PKCS1-v1_5", hash: "SHA-512" }
+    },
+    // ML-DSA (FIPS 204) in JOSE, RFC 9964. AKP has no curve: the parameter
+    // set is named by alg alone. Needs a runtime with WebCrypto ML-DSA: Node
+    // 24.7 or later, or Cloudflare Workers with the
+    // webcrypto_modern_algorithms compatibility flag. Elsewhere the import
+    // fails and verification reports unsupported_algorithm.
+    "ML-DSA-44": {
+      kty: "AKP",
+      params: { name: "ML-DSA-44" }
+    },
+    "ML-DSA-65": {
+      kty: "AKP",
+      params: { name: "ML-DSA-65" }
+    },
+    "ML-DSA-87": {
+      kty: "AKP",
+      params: { name: "ML-DSA-87" }
     }
   };
   var SUPPORTED_ALGORITHMS = Object.freeze(Object.keys(FULLY_SPECIFIED_ALGORITHMS));
@@ -422,15 +447,11 @@
     "HS512",
     "hmac-sha256"
   ]);
-  var UNIMPLEMENTED_ALGORITHMS = /* @__PURE__ */ new Set([
-    "ML-DSA-44",
-    "ML-DSA-65",
-    "ML-DSA-87"
-  ]);
   var REQUIRED_MEMBERS = {
     OKP: ["crv", "x"],
     EC: ["crv", "x", "y"],
-    RSA: ["n", "e"]
+    RSA: ["n", "e"],
+    AKP: ["pub"]
   };
   function determineAlgorithm(jwk) {
     if (!jwk || typeof jwk !== "object") {
@@ -451,9 +472,6 @@
     }
     if (POLYMORPHIC_ALGORITHMS.has(alg)) {
       throw invalidKey(`Polymorphic algorithm identifier "${alg}" is not permitted. Use a fully-specified identifier such as Ed25519 or Ed448 (RFC 9864)`);
-    }
-    if (jwk.kty === "AKP" || UNIMPLEMENTED_ALGORITHMS.has(alg)) {
-      throw unsupportedAlgorithm(`Algorithm "${alg}" (kty "${jwk.kty}") is not implemented by this verifier`);
     }
     const spec = FULLY_SPECIFIED_ALGORITHMS[alg];
     if (!spec) {
@@ -478,16 +496,32 @@
   function validateJwk(jwk) {
     determineAlgorithm(jwk);
   }
-  function withoutAlg(jwk) {
+  function forImport(jwk) {
+    if (jwk.kty === "AKP")
+      return jwk;
     const { alg: _alg, ...rest } = jwk;
     return rest;
   }
+  async function importJwk(jwk, algorithm, usage) {
+    try {
+      return await crypto.subtle.importKey("jwk", forImport(jwk), algorithm, false, [usage]);
+    } catch (error) {
+      if (error?.name === "NotSupportedError") {
+        throw unsupportedAlgorithm(`Algorithm "${jwk.alg}" is not available in this runtime`);
+      }
+      throw error;
+    }
+  }
   async function importPrivateKey(jwk) {
     const algorithm = determineAlgorithm(jwk);
-    return await crypto.subtle.importKey("jwk", withoutAlg(jwk), algorithm, false, ["sign"]);
+    return await importJwk(jwk, algorithm, "sign");
+  }
+  function hasPrivateKeyMaterial(jwk) {
+    return Boolean(jwk.d || jwk.priv);
   }
   function getPublicJwk(privateJwk) {
-    const { d, p, q, dp, dq, qi, ...publicJwk } = privateJwk;
+    const { d, p, q, dp, dq, qi, oth, ...rest } = privateJwk;
+    const { priv: _priv, ...publicJwk } = rest;
     return publicJwk;
   }
   async function sign(data, privateKey, algorithm) {
@@ -539,7 +573,7 @@
     validateJwk(signingKey);
     let privateKey;
     let algorithm;
-    if (signingKey.d) {
+    if (hasPrivateKeyMaterial(signingKey)) {
       privateKey = await importPrivateKey(signingKey);
       algorithm = getAlgorithmFromJwk(signingKey);
     } else {
@@ -719,9 +753,12 @@
     }
   };
 
+  // node_modules/@hellocoop/httpsig/dist/esm/key-resolver.js
+  init_errors();
+
   // node_modules/@hellocoop/httpsig/dist/esm/verify.js
   init_errors();
-  var jwksCache = new BoundedTtlCache();
+  var defaultKeyStore = new BoundedTtlCache();
 
   // node_modules/@hellocoop/httpsig/dist/esm/index.js
   init_signature();
@@ -2664,9 +2701,7 @@
     }
   }
   async function exportSigningJwk(kp) {
-    const jwk = await crypto.subtle.exportKey("jwk", kp.publicKey);
-    jwk.alg = "Ed25519";
-    return jwk;
+    return window.aauthEphemeral.exportPublicJwk(kp);
   }
   var SIGNED_COMPONENTS = ["@method", "@authority", "@path", "signature-key"];
   var SIGNED_COMPONENTS_WITH_BODY = [
@@ -3087,7 +3122,7 @@ ${renderJSON(body)}`;
     addLogStep(
       copy("bootstrap.generate_ephemeral.label"),
       "success",
-      desc("bootstrap.generate_ephemeral") + tokenWrap(renderJSON({ kty: publicJwk.kty, crv: publicJwk.crv, x: publicJwk.x }))
+      desc("bootstrap.generate_ephemeral") + tokenWrap(renderJSON(publicJwk))
     );
     const endpoint = `${window.location.origin}/bootstrap`;
     const body = { ps: psUrl };

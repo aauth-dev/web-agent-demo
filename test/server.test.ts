@@ -138,12 +138,23 @@ async function signJwtWith(
 
 // The agent's own signing key. Its public half goes in the cnf of every
 // token issued to this agent; its private half signs the HTTP requests.
+// RS256 with a 2048-bit modulus, as public/app.js generates it; the public
+// JWK is the cnf form: kty, n, e, alg.
 async function makeAgentKey(): Promise<{ publicJwk: JsonWebKey; privateJwk: JsonWebKey }> {
-  const kp = await webcrypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']) as CryptoKeyPair
-  const publicJwk = await webcrypto.subtle.exportKey('jwk', kp.publicKey)
-  publicJwk.alg = 'Ed25519'
+  const kp = await webcrypto.subtle.generateKey(
+    {
+      name: 'RSASSA-PKCS1-v1_5',
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: 'SHA-256',
+    },
+    true,
+    ['sign', 'verify'],
+  ) as CryptoKeyPair
+  const { kty, n, e } = await webcrypto.subtle.exportKey('jwk', kp.publicKey)
+  const publicJwk: JsonWebKey = { kty, n, e, alg: 'RS256' }
   const privateJwk = await webcrypto.subtle.exportKey('jwk', kp.privateKey)
-  privateJwk.alg = 'Ed25519'
+  privateJwk.alg = 'RS256'
   return { publicJwk, privateJwk }
 }
 
@@ -196,14 +207,7 @@ async function makePersonServer(overrides?: Record<string, unknown>) {
         aud: opts.aud,
         sub: opts.sub ?? '8f14e45fceea167a5a36dedd4bea2543',
         jti: opts.jti ?? 'pt-3ab910',
-        cnf: {
-          jwk: {
-            kty: opts.agentPublicJwk.kty,
-            crv: opts.agentPublicJwk.crv,
-            x: opts.agentPublicJwk.x,
-            alg: 'Ed25519',
-          },
-        },
+        cnf: { jwk: opts.agentPublicJwk },
         iat: now,
         exp: opts.exp ?? now + 3600,
         ...opts.extra,
@@ -257,7 +261,7 @@ async function mintAgentTokenForTest(env: any, agentPublicJwk: JsonWebKey): Prom
       jti: `jti-${Math.random().toString(36).slice(2)}`,
       // cnf.jwk must carry alg — httpsig 2.0 takes the verification
       // algorithm from the JWK and rejects a key without one.
-      cnf: { jwk: { kty: agentPublicJwk.kty, crv: agentPublicJwk.crv, x: agentPublicJwk.x, alg: 'Ed25519' } },
+      cnf: { jwk: agentPublicJwk },
       iat: now,
       exp: now + 3600,
     },
@@ -476,6 +480,12 @@ describe('POST /authorize', () => {
     // -11 removed the agent identifier from the resource token.
     expect(payload.agent).toBeUndefined()
     // agent_jkt stays: the RFC 7638 thumbprint of the agent's signing key.
+    // For the RS256 agent key that covers e, kty, n (RFC 7638 §3.2).
+    const rsaThumbprintInput = JSON.stringify({ e: agent.publicJwk.e, kty: 'RSA', n: agent.publicJwk.n })
+    const rsaJkt = Buffer.from(
+      await webcrypto.subtle.digest('SHA-256', enc.encode(rsaThumbprintInput)),
+    ).toString('base64url')
+    expect(payload.agent_jkt).toBe(rsaJkt)
     expect(payload.agent_jkt).toBe(await computeJwkThumbprint(agent.publicJwk))
 
     vi.unstubAllGlobals()

@@ -1,5 +1,7 @@
 // Ed25519 JWT signing for agent tokens
 
+import { calculateThumbprint } from '@hellocoop/httpsig'
+
 const textEncoder = new TextEncoder()
 
 function base64urlEncode(data: Uint8Array): string {
@@ -57,19 +59,21 @@ export function sanitizeCnfJwk(jwk: JsonWebKey): JsonWebKey {
   if (jwk.kty === 'OKP') return { kty: 'OKP', crv: jwk.crv, x: jwk.x, ...alg }
   if (jwk.kty === 'EC') return { kty: 'EC', crv: jwk.crv, x: jwk.x, y: jwk.y, ...alg }
   if (jwk.kty === 'RSA') return { kty: 'RSA', n: jwk.n, e: jwk.e, ...alg }
+  // RFC 9964 (ML-DSA): pub is the public key, priv the private seed.
+  if (jwk.kty === 'AKP') {
+    const { pub } = jwk as JsonWebKey & { pub?: string }
+    return { kty: 'AKP', pub, ...alg } as JsonWebKey
+  }
   const { d: _d, key_ops: _ops, ext: _ext, ...rest } = jwk as unknown as Record<string, unknown>
   return rest as unknown as JsonWebKey
 }
 
+// JWK thumbprint (RFC 7638; RFC 9964 for AKP). The members depend on kty:
+// crv, kty, x for OKP; e, kty, n for RSA; crv, kty, x, y for EC; alg, kty,
+// pub for AKP. The browser agent's cnf key is RS256, so an OKP-only
+// thumbprint would give every RSA key the same value.
 export async function computeJwkThumbprint(jwk: JsonWebKey): Promise<string> {
-  // Per RFC 7638: lexicographic order of required members for OKP: crv, kty, x
-  const thumbprintInput = JSON.stringify({
-    crv: jwk.crv,
-    kty: jwk.kty,
-    x: jwk.x,
-  })
-  const hash = await crypto.subtle.digest('SHA-256', textEncoder.encode(thumbprintInput))
-  return base64urlEncode(new Uint8Array(hash))
+  return calculateThumbprint(jwk)
 }
 
 export async function signJWT(
@@ -113,6 +117,7 @@ export function decodeJWTHeader(jwt: string): Record<string, unknown> {
 // (iss/aud/exp/nbf/jti).
 // Maps JWT alg → WebCrypto import/verify parameters. Extend here for new
 // algorithms. Hellō's issuer JWKS uses RS256; our own JWKS uses Ed25519.
+// AAuth requires every party to verify RS256 and ML-DSA-65.
 //
 // `EdDSA` is deliberately absent, on both sides. We emit the
 // fully-specified `Ed25519`, and we refuse the polymorphic identifier on
@@ -134,6 +139,8 @@ const JWT_ALG_PARAMS: Record<string, { importAlgo: any; verifyAlgo: any }> = {
     importAlgo: { name: 'ECDSA', namedCurve: 'P-256' },
     verifyAlgo: { name: 'ECDSA', hash: 'SHA-256' },
   },
+  // RFC 9964. AKP JWK. Needs the webcrypto_modern_algorithms compatibility flag.
+  'ML-DSA-65': { importAlgo: { name: 'ML-DSA-65' }, verifyAlgo: { name: 'ML-DSA-65' } },
 }
 
 export async function verifyJWT(
@@ -161,17 +168,20 @@ export async function verifyJWT(
 
   for (const jwk of candidates) {
     try {
-      // Strip alg before import: signature-key -08 JWKS keys carry the
+      // Strip alg from OKP keys only: signature-key -08 JWKS keys carry the
       // fully-specified alg "Ed25519" (RFC 9864), which workerd's importKey
       // rejects for OKP keys (it only accepts "EdDSA" or no alg). The
-      // algorithm is passed explicitly via importAlgo, so alg is redundant.
+      // algorithm is passed explicitly via importAlgo, so alg is redundant
+      // there. An AKP (ML-DSA) key must keep alg: workerd requires it on
+      // import.
       //
       // DO NOT REMOVE while fixing an emit-side alg. Emitting "Ed25519"
       // (headers, JWKS, cnf.jwk) and stripping it before importKey are
       // opposite ends of the same pipe. Tests run under environment:
       // 'node', where this import succeeds either way — breaking it passes
       // CI and fails on deploy to workerd.
-      const { alg: _alg, ...importJwk } = jwk as JsonWebKey & { alg?: string }
+      const { alg: _alg, ...stripped } = jwk as JsonWebKey & { alg?: string }
+      const importJwk = jwk.kty === 'OKP' ? stripped : jwk
       const key = await crypto.subtle.importKey(
         'jwk',
         { ...importJwk, key_ops: ['verify'] },
@@ -179,6 +189,9 @@ export async function verifyJWT(
         false,
         ['verify']
       )
+      // RFC 7518 §3.3: an RSA key MUST be at least 2048 bits.
+      const bits = (key.algorithm as { modulusLength?: number }).modulusLength ?? 0
+      if (jwk.kty === 'RSA' && bits < 2048) continue
       const ok = await crypto.subtle.verify(
         algParams.verifyAlgo,
         key,

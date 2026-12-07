@@ -59,7 +59,7 @@ After deployment, verify these URLs return valid JSON:
 This is an **AAuth agent server** implementing the browser-based agent pattern from the AAuth protocol spec:
 
 1. **WebAuthn authentication** — binds user authentication to the device and origin, preventing scripts or headless browsers from impersonating the web page
-2. **Ephemeral key binding** — the browser generates an Ed25519 key pair via Web Crypto API; the agent server issues an agent token (`aa-agent+jwt`) binding that ephemeral key to an agent identifier
+2. **Ephemeral key binding** — the browser generates an RS256 key pair (RSA, 2048-bit modulus) via Web Crypto API; the agent server issues an agent token (`aa-agent+jwt`) binding that ephemeral key to an agent identifier
 3. **Well-known metadata** — publishes `/.well-known/aauth-agent.json` and `/.well-known/jwks.json` so any AAuth party can discover and verify this agent's identity
 4. **Agent token issuance** — the `/token` endpoint issues signed JWTs with the agent's identity (`aauth:{local}@{domain}`), the ephemeral public key in the `cnf` claim, and the agent server's signature
 
@@ -69,5 +69,5 @@ The agent token lifetime is tied to the browser session. The web server controls
 
 - **Runtime**: Cloudflare Workers (Hono framework)
 - **Auth state**: Cloudflare KV (WebAuthn credentials and sessions)
-- **Signing**: Ed25519 via Web Crypto API (both server-side JWT signing and client-side ephemeral keys)
+- **Signing**: Web Crypto API. Ed25519 for server-side JWT signing; RS256 for the browser agent's key
 - **Protocol**: AAuth Protocol — https://aauth.dev

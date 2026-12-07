@@ -6,7 +6,7 @@ Live at [web-agent.aauth.dev](https://web-agent.aauth.dev).
 ## What it does
 
 - Registers and authenticates users via WebAuthn passkeys
-- Issues ephemeral `aa-agent+jwt` agent tokens bound to a browser-generated Ed25519 key pair
+- Issues ephemeral `aa-agent+jwt` agent tokens bound to a browser-generated RS256 key pair (RSA, 2048-bit modulus)
 - Publishes `/.well-known/aauth-agent.json` and `/.well-known/jwks.json`
 - Wearing its resource hat, requires an `aa-person+jwt` person token at
   `/authorize` and issues `aa-resource+jwt` resource tokens naming the

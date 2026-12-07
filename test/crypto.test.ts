@@ -261,6 +261,70 @@ describe('verifyJWT alg handling', () => {
     await expect(verifyJWT('eyJhbGciOiJub25lIn0.eyJhIjoxfQ.', { keys: [publicJwk] }))
       .rejects.toThrow(/unsupported alg/)
   })
+
+  // AAuth requires every party to verify RS256 and ML-DSA-65.
+  async function signWith(alg: string, algo: AlgorithmIdentifier, privateKey: CryptoKey, kid: string) {
+    const enc = (o: unknown) => base64urlEncode(new TextEncoder().encode(JSON.stringify(o)))
+    const input = `${enc({ alg, typ: 'aa-person+jwt', kid })}.${enc({ iss: 'https://ps.test', sub: 'abc' })}`
+    const sig = await webcrypto.subtle.sign(algo, privateKey, new TextEncoder().encode(input))
+    return `${input}.${base64urlEncode(new Uint8Array(sig))}`
+  }
+
+  it('accepts a token headed RS256', async () => {
+    const kp = await webcrypto.subtle.generateKey(
+      { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+      true, ['sign', 'verify'],
+    ) as CryptoKeyPair
+    const { kty, n, e } = await webcrypto.subtle.exportKey('jwk', kp.publicKey)
+    const jwk = { kty, n, e, alg: 'RS256', kid: 'rsa-1' }
+    const jwt = await signWith('RS256', 'RSASSA-PKCS1-v1_5', kp.privateKey, 'rsa-1')
+    const { payload } = await verifyJWT(jwt, { keys: [jwk] })
+    expect(payload.sub).toBe('abc')
+  })
+
+  it('rejects an RS256 token whose key is under 2048 bits', async () => {
+    const kp = await webcrypto.subtle.generateKey(
+      { name: 'RSASSA-PKCS1-v1_5', modulusLength: 1024, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+      true, ['sign', 'verify'],
+    ) as CryptoKeyPair
+    const { kty, n, e } = await webcrypto.subtle.exportKey('jwk', kp.publicKey)
+    const jwk = { kty, n, e, alg: 'RS256', kid: 'rsa-small' }
+    const jwt = await signWith('RS256', 'RSASSA-PKCS1-v1_5', kp.privateKey, 'rsa-small')
+    await expect(verifyJWT(jwt, { keys: [jwk] })).rejects.toThrow(/signature verification failed/)
+  })
+
+  it('accepts a token headed ML-DSA-65 against an AKP JWK that keeps alg', async () => {
+    const kp = await webcrypto.subtle.generateKey({ name: 'ML-DSA-65' }, true, ['sign', 'verify']) as CryptoKeyPair
+    const { kty, alg, pub } = await webcrypto.subtle.exportKey('jwk', kp.publicKey) as JsonWebKey & { pub: string }
+    expect(kty).toBe('AKP')
+    const jwk = { kty, alg, pub, kid: 'mldsa-1' } as JsonWebKey
+    const jwt = await signWith('ML-DSA-65', { name: 'ML-DSA-65' }, kp.privateKey, 'mldsa-1')
+    const { payload } = await verifyJWT(jwt, { keys: [jwk] })
+    expect(payload.sub).toBe('abc')
+  })
+})
+
+describe('computeJwkThumbprint key types', () => {
+  const sha256b64u = async (s: string) =>
+    base64urlEncode(new Uint8Array(await webcrypto.subtle.digest('SHA-256', new TextEncoder().encode(s))))
+
+  it('RSA: e, kty, n (RFC 7638 §3.2)', async () => {
+    const jwk = { kty: 'RSA', n: 'nnnn', e: 'AQAB', alg: 'RS256' } as JsonWebKey
+    expect(await computeJwkThumbprint(jwk))
+      .toBe(await sha256b64u('{"e":"AQAB","kty":"RSA","n":"nnnn"}'))
+  })
+
+  it('AKP: alg, kty, pub (RFC 9964)', async () => {
+    const jwk = { kty: 'AKP', alg: 'ML-DSA-65', pub: 'pppp' } as unknown as JsonWebKey
+    expect(await computeJwkThumbprint(jwk))
+      .toBe(await sha256b64u('{"alg":"ML-DSA-65","kty":"AKP","pub":"pppp"}'))
+  })
+
+  it('distinct RSA keys get distinct thumbprints', async () => {
+    const a = { kty: 'RSA', n: 'aaaa', e: 'AQAB' } as JsonWebKey
+    const b = { kty: 'RSA', n: 'bbbb', e: 'AQAB' } as JsonWebKey
+    expect(await computeJwkThumbprint(a)).not.toBe(await computeJwkThumbprint(b))
+  })
 })
 
 describe('agent_jkt computation (resource-token claim)', () => {

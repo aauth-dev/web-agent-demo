@@ -74,13 +74,12 @@ function tryParseBody(body) {
   try { return JSON.parse(body) } catch { return body }
 }
 
-// Export the ephemeral key pair's public JWK for use as a httpsig signing
-// key. httpsig 2.0 (signature-key -08, RFC 9864) requires every JWK to
-// carry a fully-specified alg; WebCrypto's exportKey does not set one.
+// Export the agent key pair's public JWK for use as a httpsig signing key:
+// kty, n, e and alg RS256. httpsig takes the signature algorithm from alg
+// (signature-key -08, RFC 9864) and signs with RSASSA-PKCS1-v1_5 SHA-256.
+// app.js owns the key algorithm, so it does the export.
 async function exportSigningJwk(kp) {
-  const jwk = await crypto.subtle.exportKey('jwk', kp.publicKey)
-  jwk.alg = 'Ed25519'
-  return jwk
+  return window.aauthEphemeral.exportPublicJwk(kp)
 }
 
 // RFC 9421 covered components for every signed request we make.
@@ -792,7 +791,7 @@ async function runBootstrap(psUrl) {
   const { keyPair, publicJwk } = await window.aauthEphemeral.rotate()
   addLogStep(copy('bootstrap.generate_ephemeral.label'), 'success',
     desc('bootstrap.generate_ephemeral') +
-    tokenWrap(renderJSON({ kty: publicJwk.kty, crv: publicJwk.crv, x: publicJwk.x }))
+    tokenWrap(renderJSON(publicJwk))
   )
 
   // Step 1: POST /bootstrap to the Agent Provider. Signed sig=hwk so
